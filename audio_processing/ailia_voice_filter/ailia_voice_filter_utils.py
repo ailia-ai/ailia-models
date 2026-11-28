@@ -111,8 +111,10 @@ MODELS = {
         # hop; the output level is unchanged either way.
         'input_level': None,
         # An all-zero d-vector (no enrollment) makes the graph keep every
-        # talker and only remove noise; the same nine states either way.
-        'state_shapes': dict(_STATE_SHAPES, spec_queue=(1, 4, 161, 2)),
+        # talker and only remove noise; the same ten states either way.  The
+        # tenth, `level`, is a running measure of the input level the graph
+        # keeps for itself (it starts at zero and is carried like the others).
+        'state_shapes': dict(_STATE_SHAPES, spec_queue=(1, 4, 161, 2), level=(1,)),
         'initial': dict(_INITIAL),
         'null_mode': 'all-zero dvector',
     },

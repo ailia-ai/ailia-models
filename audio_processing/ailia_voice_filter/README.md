@@ -73,7 +73,7 @@ written at that rate.
 - 48 kHz, `n_fft` 960, hop 480, Vorbis window at half overlap
 - Input: one frame of complex spectrum (`real`, `imaginary`, 481 bins each),
   a 256-d `dvector`, and nine state tensors
-- Output: the enhanced spectrum and the nine states
+- Output: the enhanced spectrum and the ten states
 - Latency: 960 samples (20 ms), plus the 480 the analysis framing costs
 
 The graph returns a spectrum, not a mask — the deep filter is complex and spans
@@ -84,8 +84,8 @@ spectrum by `1/960` going in and divides by it coming out.
 
 - 16 kHz, `n_fft` 320, hop 160, Vorbis window at half overlap
 - Input: one frame of complex spectrum (`real`, `imaginary`, 161 bins each),
-  a 192-d `dvector`, and nine state tensors
-- Output: the enhanced spectrum and the nine states
+  a 192-d `dvector`, and ten state tensors
+- Output: the enhanced spectrum and the ten states
 - Latency: 320 samples (20 ms), plus the 160 the analysis framing costs
 
 The same calling convention as the 48 kHz graph: the caller does the framing
