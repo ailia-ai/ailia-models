@@ -68,6 +68,13 @@ parser.add_argument(
     help="the .txt file contains the bounding boxes of the first frame in x,y,w,h format, one object per line",
 )
 parser.add_argument(
+    "--mask_path",
+    type=str,
+    nargs="+",
+    default=None,
+    help="mask images of the first frame, one object per file. if specified, the tracker is initialized with the masks instead of the bounding boxes",
+)
+parser.add_argument(
     "-m", "--model_type", default="large", choices=MODEL_TYPES, help="model type"
 )
 parser.add_argument("--onnx", action="store_true", help="execute onnxruntime version.")
@@ -84,6 +91,12 @@ def load_txt(txt_path):
         lines = [line for line in f.readlines() if line.strip()]
     bboxes = [list(map(float, line.split(","))) for line in lines]
     return bboxes
+
+
+def load_masks(mask_paths):
+    masks = [cv2.imread(path, cv2.IMREAD_GRAYSCALE) for path in mask_paths]
+    masks = [(mask > 0).astype(np.uint8) for mask in masks]
+    return masks
 
 
 def load_video_frames(input_path):
@@ -130,6 +143,28 @@ def round_to_bfloat16(x):
     bits = np.ascontiguousarray(x, dtype=np.float32).view(np.uint32)
     bits = (bits + 0x7FFF + ((bits >> 16) & 1)) & 0xFFFF0000
     return bits.astype(np.uint32).view(np.float32)
+
+
+def antialias_weights(in_size, out_size):
+    # bilinear (triangle) filter whose support is widened by the scale factor when downsampling
+    scale = in_size / out_size
+    support = max(scale, 1.0)
+    weights = np.zeros((out_size, in_size), dtype=np.float32)
+    for i in range(out_size):
+        center = scale * (i + 0.5)
+        xmin = max(int(center - support + 0.5), 0)
+        xmax = min(int(center + support + 0.5), in_size)
+        x = (np.arange(xmin, xmax) - center + 0.5) / support
+        w = np.clip(1.0 - np.abs(x), 0.0, None)
+        weights[i, xmin:xmax] = w / w.sum()
+    return weights
+
+
+def resize_antialias(img, height, width):
+    # bilinear resize of a 2D float image with antialiasing
+    img = antialias_weights(img.shape[0], height) @ img.astype(np.float32)
+    img = img @ antialias_weights(img.shape[1], width).T
+    return img
 
 
 def resize_masks(masks, height, width):
@@ -259,7 +294,11 @@ class D4SMTracker:
         point_labels,
         high_res_features,
         multimask_output,
+        mask_inputs=None,
     ):
+        has_mask_input = mask_inputs is not None
+        if not has_mask_input:
+            mask_inputs = np.zeros((1, 1, IMAGE_SIZE, IMAGE_SIZE), dtype=np.float32)
         output = self.run(
             self.sam_heads,
             {
@@ -269,6 +308,8 @@ class D4SMTracker:
                 "high_res_features_0": high_res_features[0],
                 "high_res_features_1": high_res_features[1],
                 "multimask_output": np.array(multimask_output, dtype=np.int64),
+                "mask_inputs": mask_inputs,
+                "has_mask_input": np.array(has_mask_input, dtype=np.int64),
             },
         )
         low_res_multimasks, ious, low_res_masks, obj_ptr, object_score_logits = output
@@ -288,7 +329,7 @@ class D4SMTracker:
         )
         return round_to_bfloat16(maskmem_features), maskmem_pos_enc
 
-    def initialize(self, img, bboxes):
+    def initialize(self, img, init_regions):
         self.frame_index = 0
         if self.img_width is None or self.img_height is None:
             self.img_height, self.img_width = img.shape[:2]
@@ -304,25 +345,50 @@ class D4SMTracker:
         self.object_sizes = []
         self.last_added = []
 
-        for bbox in bboxes:
-            box = np.array(
-                [bbox[0], bbox[1], bbox[0] + bbox[2], bbox[1] + bbox[3]],
-                dtype=np.float32,
-            )
-            point_coords = box.reshape(1, 2, 2)
-            point_coords = point_coords / np.array(
-                [self.img_width, self.img_height], dtype=np.float32
-            )
-            point_coords = point_coords * IMAGE_SIZE
-            point_labels = np.array([[2, 3]], dtype=np.int32)
+        # each region is given as either a mask or a bounding box
+        for reg in init_regions:
+            if "mask" in reg:
+                mask_inputs = reg["mask"].astype(np.float32)
+                if mask_inputs.shape != (IMAGE_SIZE, IMAGE_SIZE):
+                    mask_inputs = resize_antialias(mask_inputs, IMAGE_SIZE, IMAGE_SIZE)
+                    mask_inputs = (mask_inputs >= 0.5).astype(np.float32)
 
-            _, _, low_res_masks, obj_ptr, object_score_logits = self.forward_sam_heads(
-                pix_feat,
-                point_coords,
-                point_labels,
-                high_res_features,
-                multimask_output=False,
-            )
+                # the mask itself is used as the output: only the object pointer comes from the model
+                _, _, _, obj_ptr, object_score_logits = self.forward_sam_heads(
+                    backbone_fpn_2,
+                    np.zeros((1, 1, 2), dtype=np.float32),
+                    -np.ones((1, 1), dtype=np.int32),
+                    high_res_features,
+                    multimask_output=False,
+                    mask_inputs=mask_inputs[None, None],
+                )
+                # -10/+10 as logits for neg/pos pixels
+                high_res_masks = mask_inputs * 20.0 - 10.0
+                low_res_masks = resize_antialias(
+                    high_res_masks, IMAGE_SIZE // 4, IMAGE_SIZE // 4
+                )[None, None]
+            else:
+                bbox = reg["bbox"]
+                box = np.array(
+                    [bbox[0], bbox[1], bbox[0] + bbox[2], bbox[1] + bbox[3]],
+                    dtype=np.float32,
+                )
+                point_coords = box.reshape(1, 2, 2)
+                point_coords = point_coords / np.array(
+                    [self.img_width, self.img_height], dtype=np.float32
+                )
+                point_coords = point_coords * IMAGE_SIZE
+                point_labels = np.array([[2, 3]], dtype=np.int32)
+
+                _, _, low_res_masks, obj_ptr, object_score_logits = (
+                    self.forward_sam_heads(
+                        pix_feat,
+                        point_coords,
+                        point_labels,
+                        high_res_features,
+                        multimask_output=False,
+                    )
+                )
             low_res_masks = fill_holes_in_mask_scores(low_res_masks, FILL_HOLE_AREA)
 
             maskmem_features, maskmem_pos_enc = self.encode_new_memory(
@@ -681,7 +747,10 @@ class D4SMTracker:
 def recognize_from_video(models):
     video_path = args.video if args.video else args.input[0]
     frames, frame_rate = load_video_frames(video_path)
-    bboxes = load_txt(args.txt_path)
+    if args.mask_path:
+        init_regions = [{"mask": mask} for mask in load_masks(args.mask_path)]
+    else:
+        init_regions = [{"bbox": bbox} for bbox in load_txt(args.txt_path)]
     video_height, video_width = frames[0].shape[:2]
 
     tracker = D4SMTracker(models)
@@ -697,9 +766,13 @@ def recognize_from_video(models):
         logger.info(f"frame {frame_idx + 1}/{len(frames)}")
         vis = img[:, :, ::-1].copy()  # BGR -> RGB
         if frame_idx == 0:
-            tracker.initialize(img, bboxes)
-            for i, bbox in enumerate(bboxes):
-                overlay_rectangle(vis, bbox, COLOR_PALETTE[i % len(COLOR_PALETTE)])
+            tracker.initialize(img, init_regions)
+            for i, reg in enumerate(init_regions):
+                color = COLOR_PALETTE[i % len(COLOR_PALETTE)]
+                if "mask" in reg:
+                    overlay_mask(vis, reg["mask"], color)
+                else:
+                    overlay_rectangle(vis, reg["bbox"], color)
         else:
             masks = tracker.track(img)
             for i, mask in enumerate(masks):
