@@ -2,7 +2,6 @@ import cv2
 import numpy as np
 from PIL import Image
 
-
 # ======================
 # Parameters
 # ======================
@@ -98,15 +97,22 @@ def resize_antialias(img, height, width):
 
 
 def resize_masks(masks, height, width):
-    # bilinear upsampling of low-res mask logits (N, C, h, w) to the video resolution
+    # bilinear upsampling of low-res mask logits (N, C, h, w) to binary masks of the video resolution
     n, c = masks.shape[:2]
-    out = np.zeros((n, c, height, width), dtype=np.float32)
+    out = np.zeros((n, c, height, width), dtype=np.uint8)
     for i in range(n):
         for j in range(c):
-            out[i, j] = cv2.resize(
+            mask = cv2.resize(
                 masks[i, j], (width, height), interpolation=cv2.INTER_LINEAR
             )
+            out[i, j] = mask > 0
     return out
+
+
+def to_memory_tokens(x):
+    # (N, MEM_DIM, h, w) feature maps -> (N * h * w, MEM_DIM) tokens
+    n = x.shape[0]
+    return x.reshape(n, MEM_DIM, -1).transpose(0, 2, 1).reshape(-1, MEM_DIM)
 
 
 def fill_holes_in_mask_scores(mask, max_area):
@@ -184,6 +190,7 @@ class D4SMTracker:
         self.img_height = None
         self.frame_index = 0
         self.maskmem_pos_enc = None
+        self.memory_pos_tokens = None
 
         self.per_object_outputs_all = {}
         self.per_object_obj_ptr = {}
@@ -314,7 +321,7 @@ class D4SMTracker:
             low_res_masks = fill_holes_in_mask_scores(low_res_masks, FILL_HOLE_AREA)
             mask = resize_masks(low_res_masks, self.img_height, self.img_width)
             obj_ids.append(self.next_obj_id)
-            masks.append((mask[0, 0] > 0).astype(np.uint8))
+            masks.append(mask[0, 0])
 
             maskmem_features, maskmem_pos_enc = self.encode_new_memory(
                 backbone_fpn_2,
@@ -324,6 +331,13 @@ class D4SMTracker:
             )
             if self.maskmem_pos_enc is None:
                 self.maskmem_pos_enc = maskmem_pos_enc[0:1]
+                # positional encodings of the memory tokens for each temporal position
+                self.memory_pos_tokens = [
+                    to_memory_tokens(
+                        self.maskmem_pos_enc + tpos_enc.transpose(2, 0, 1)[None]
+                    )
+                    for tpos_enc in self.maskmem_tpos_enc
+                ]
 
             self.per_object_outputs_all[self.next_obj_id] = [
                 {
@@ -353,20 +367,22 @@ class D4SMTracker:
     ):
         """Fuse the current frame's visual feature map with each object's memory."""
         per_obj_memory, per_obj_memory_pos = [], []
-        per_obj_obj_ptrs, per_obj_obj_pos = [], []
+        per_obj_num_ptr_tokens = []
         for obj_id in obj_ids:
             obj_mem = self.per_object_outputs_all[obj_id]
             memory, memory_pos = [], []
             for idx, mem_el in enumerate(obj_mem):
-                memory.append(mem_el["maskmem_features"])
+                # the tokens of a memory element are made once and reused in later frames
+                if "memory_tokens" not in mem_el:
+                    mem_el["memory_tokens"] = to_memory_tokens(
+                        mem_el["maskmem_features"]
+                    )
+                memory.append(mem_el["memory_tokens"])
                 # the initial frame and DRM frames share the most distant temporal position
                 if mem_el["is_init"] or mem_el["is_drm"]:
-                    maskmem_tpos_enc = self.maskmem_tpos_enc[-1]
+                    memory_pos.append(self.memory_pos_tokens[-1])
                 else:
-                    maskmem_tpos_enc = self.maskmem_tpos_enc[len(obj_mem) - idx - 1]
-                memory_pos.append(
-                    self.maskmem_pos_enc + maskmem_tpos_enc.transpose(2, 0, 1)[None]
-                )
+                    memory_pos.append(self.memory_pos_tokens[len(obj_mem) - idx - 1])
 
             obj_mem_obj_ptr = self.per_object_obj_ptr[obj_id]
             obj_ptrs = [ptr_el["obj_ptr"] for ptr_el in obj_mem_obj_ptr]
@@ -381,54 +397,41 @@ class D4SMTracker:
                 obj_pos @ self.obj_ptr_tpos_proj_weight.T + self.obj_ptr_tpos_proj_bias
             )
 
-            per_obj_memory.append(np.concatenate(memory, axis=0))
-            per_obj_memory_pos.append(np.concatenate(memory_pos, axis=0))
-            per_obj_obj_ptrs.append(np.concatenate(obj_ptrs, axis=0))
-            per_obj_obj_pos.append(obj_pos)
+            # split a pointer into (HIDDEN_DIM // MEM_DIM) tokens
+            tokens_per_ptr = HIDDEN_DIM // MEM_DIM
+            memory.append(np.concatenate(obj_ptrs, axis=0).reshape(-1, MEM_DIM))
+            memory_pos.append(
+                np.repeat(obj_pos[:, None, :], tokens_per_ptr, axis=1).reshape(
+                    -1, MEM_DIM
+                )
+            )
+
+            per_obj_memory.append(memory)
+            per_obj_memory_pos.append(memory_pos)
+            per_obj_num_ptr_tokens.append(memory[-1].shape[0])
 
         # objects with the same number of memory elements are processed together
         per_obj_nmem_dict = {}
         for obj_idx in range(len(obj_ids)):
-            nmem_el = (
-                per_obj_memory[obj_idx].shape[0] * per_obj_memory[obj_idx].shape[1]
-                + per_obj_obj_ptrs[obj_idx].shape[0]
-            )
+            nmem_el = sum(len(tokens) for tokens in per_obj_memory[obj_idx])
             per_obj_nmem_dict.setdefault(nmem_el, []).append(obj_idx)
 
         per_obj_pix_feat_with_mem = [None] * len(obj_ids)
-        tokens_per_ptr = HIDDEN_DIM // MEM_DIM
-        for obj_idxs in per_obj_nmem_dict.values():
-            multi_memory, multi_memory_pos = [], []
-            for obj_idx in obj_idxs:
-                n_mem = per_obj_memory[obj_idx].shape[0]
-                memory = (
-                    per_obj_memory[obj_idx]
-                    .reshape(n_mem, MEM_DIM, -1)
-                    .transpose(0, 2, 1)
-                    .reshape(-1, MEM_DIM)
-                )
-                memory_pos = (
-                    per_obj_memory_pos[obj_idx]
-                    .reshape(n_mem, MEM_DIM, -1)
-                    .transpose(0, 2, 1)
-                    .reshape(-1, MEM_DIM)
-                )
-
-                # split a pointer into (HIDDEN_DIM // MEM_DIM) tokens
-                obj_ptrs = per_obj_obj_ptrs[obj_idx].reshape(-1, MEM_DIM)
-                obj_pos = np.repeat(
-                    per_obj_obj_pos[obj_idx][:, None, :], tokens_per_ptr, axis=1
-                ).reshape(-1, MEM_DIM)
-                num_obj_ptr_tokens = obj_ptrs.shape[0]
-
-                multi_memory.append(
-                    np.concatenate([memory, obj_ptrs], axis=0)[:, None, :]
-                )
-                multi_memory_pos.append(
-                    np.concatenate([memory_pos, obj_pos], axis=0)[:, None, :]
-                )
-
+        for nmem_el, obj_idxs in per_obj_nmem_dict.items():
+            # the memory tokens of the objects are written side by side along the batch axis
             n_obj = len(obj_idxs)
+            memory = np.empty((nmem_el, n_obj, MEM_DIM), dtype=np.float32)
+            memory_pos = np.empty((nmem_el, n_obj, MEM_DIM), dtype=np.float32)
+            for i, obj_idx in enumerate(obj_idxs):
+                start = 0
+                for tokens, pos_tokens in zip(
+                    per_obj_memory[obj_idx], per_obj_memory_pos[obj_idx]
+                ):
+                    memory[start : start + len(tokens), i] = tokens
+                    memory_pos[start : start + len(tokens), i] = pos_tokens
+                    start += len(tokens)
+            num_obj_ptr_tokens = per_obj_num_ptr_tokens[obj_idxs[0]]
+
             curr = np.repeat(vision_feats, n_obj, axis=1)
             curr_pos = np.repeat(vision_pos_embeds, n_obj, axis=1)
             pix_feat_with_mem = self.run(
@@ -436,10 +439,8 @@ class D4SMTracker:
                 {
                     "curr": curr,
                     "curr_pos": curr_pos,
-                    "memory": np.concatenate(multi_memory, axis=1).astype(np.float32),
-                    "memory_pos": np.concatenate(multi_memory_pos, axis=1).astype(
-                        np.float32
-                    ),
+                    "memory": memory,
+                    "memory_pos": memory_pos,
                     "num_obj_ptr_tokens": np.array(num_obj_ptr_tokens, dtype=np.int64),
                 },
             )[0]
@@ -456,9 +457,11 @@ class D4SMTracker:
             self.get_features(img)
         )
         high_res_features = [backbone_fpn_0, backbone_fpn_1]
-        vision_feats = backbone_fpn_2.reshape(1, HIDDEN_DIM, -1).transpose(2, 0, 1)
-        vision_pos_embeds = vision_pos_enc_2.reshape(1, HIDDEN_DIM, -1).transpose(
-            2, 0, 1
+        vision_feats = np.ascontiguousarray(
+            backbone_fpn_2.reshape(1, HIDDEN_DIM, -1).transpose(2, 0, 1)
+        )
+        vision_pos_embeds = np.ascontiguousarray(
+            vision_pos_enc_2.reshape(1, HIDDEN_DIM, -1).transpose(2, 0, 1)
         )
 
         # objects are processed in groups of at most max_batch_sz
@@ -497,13 +500,8 @@ class D4SMTracker:
 
         pred_masks = fill_holes_in_mask_scores(pred_masks, FILL_HOLE_AREA)
         masks_out = resize_masks(pred_masks, self.img_height, self.img_width)
-        m = [(m_[0] > 0).astype(np.uint8) for m_ in masks_out]
+        m = [m_[0] for m_ in masks_out]
         n_pixels_pos = [m_single.sum() for m_single in m]
-
-        alternative_masks_all = resize_masks(
-            low_res_multimasks, self.img_height, self.img_width
-        )
-        alternative_masks_all = (alternative_masks_all > 0).astype(np.uint8)
 
         for obj_idx, obj_id in enumerate(self.all_obj_ids):
             # a DRM element postponed from the previous frame replaces the last RAM element
@@ -576,11 +574,6 @@ class D4SMTracker:
             if MAX_DRM > 0:
                 m_idx = np.argmax(all_ious[obj_idx])
                 m_iou = all_ious[obj_idx][m_idx]
-                alternative_masks = [
-                    mask
-                    for i, mask in enumerate(alternative_masks_all[obj_idx])
-                    if i != m_idx
-                ]
 
                 # object size relative to the recent frames
                 self.object_sizes[obj_idx].append(n_pixels_pos[obj_idx])
@@ -606,6 +599,16 @@ class D4SMTracker:
                 ):
                     chosen_mask_np = m[obj_idx]
                     chosen_bbox = mask_to_box(chosen_mask_np)
+
+                    # the other candidate masks are resized only when they are needed
+                    alternative_masks = resize_masks(
+                        low_res_multimasks[obj_idx : obj_idx + 1],
+                        self.img_height,
+                        self.img_width,
+                    )[0]
+                    alternative_masks = [
+                        mask for i, mask in enumerate(alternative_masks) if i != m_idx
+                    ]
 
                     # alternative masks outside the chosen mask (largest connected component only)
                     alternative_masks = [
