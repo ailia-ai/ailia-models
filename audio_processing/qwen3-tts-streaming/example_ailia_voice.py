@@ -1,5 +1,6 @@
 # pip3 install ailia_voice
-# Qwen3-TTS requires ailia AI Voice 1.7.0 or later (ailia SDK 1.7.0 and ailia Tokenizer 1.7.0 are installed with it).
+# Qwen3-TTS requires ailia AI Voice 1.6.0 or later, ailia SDK 1.7.0 or later and ailia Tokenizer 1.7.0 or later.
+# pip3 install -U ailia ailia_tokenizer
 
 import ailia_voice
 
