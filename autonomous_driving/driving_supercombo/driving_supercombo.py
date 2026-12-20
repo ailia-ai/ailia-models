@@ -81,6 +81,29 @@ DEVICE_CAMERAS = {
     (1164, 874): 910.0,
 }
 
+HEIGHT_INIT = 1.22
+
+# the mounting angles are only updated while driving straight and fast
+MIN_SPEED_FILTER = 15 * 0.44704
+MAX_VEL_ANGLE_STD = np.radians(0.25)
+MAX_YAW_RATE_FILTER = np.radians(2)
+MAX_HEIGHT_STD = np.exp(-3.5)
+
+# the estimates are averaged in blocks of frames
+SMOOTH_CYCLES = 10
+BLOCK_SIZE = 100
+INPUTS_NEEDED = 5
+INPUTS_WANTED = 50
+MAX_ALLOWED_YAW_SPREAD = np.radians(2)
+MAX_ALLOWED_PITCH_SPREAD = np.radians(4)
+
+# range of the mounting angles in which the model input still fits in the road camera
+PITCH_LIMITS = np.array([-0.09074112085129739, 0.17])
+YAW_LIMITS = np.array([-0.06912048084718224, 0.06912048084718235])
+
+# the model input is cut out again every this number of frames
+CALIB_UPDATE_INTERVAL = 5
+
 # delay until the predicted action takes effect [s] (steering, acceleration)
 LAT_DELAY = 0.3
 LONG_DELAY = 0.45
@@ -95,6 +118,43 @@ parser.add_argument(
     default="standard",
     choices=("standard", "big"),
     help="model type",
+)
+parser.add_argument(
+    "--focal", type=float, default=None, help="focal length of the road camera [px]"
+)
+parser.add_argument(
+    "--hfov",
+    type=float,
+    default=None,
+    help="horizontal field of view of the road camera [deg], used instead of --focal",
+)
+parser.add_argument(
+    "--roll", type=float, default=0.0, help="initial mounting roll of the camera [rad]"
+)
+parser.add_argument(
+    "--pitch",
+    type=float,
+    default=0.0,
+    help="initial mounting pitch of the camera [rad], positive when facing down",
+)
+parser.add_argument(
+    "--yaw", type=float, default=0.0, help="initial mounting yaw of the camera [rad]"
+)
+parser.add_argument(
+    "--height",
+    type=float,
+    default=HEIGHT_INIT,
+    help="initial height of the camera from the road [m], used for drawing",
+)
+parser.add_argument(
+    "--valid_blocks",
+    type=int,
+    default=0,
+    help="number of blocks the initial mounting angles and height were averaged over, "
+    "reported at the end of a previous run",
+)
+parser.add_argument(
+    "--rhd", action="store_true", help="right-hand drive (left-hand traffic)"
 )
 parser.add_argument("--onnx", action="store_true", help="execute onnxruntime version.")
 args = update_parser(parser)
@@ -118,6 +178,13 @@ def euler2rot(euler):
     Rz = np.array([[cz, -sz, 0], [sz, cz, 0], [0, 0, 1]])
 
     return Rz @ Ry @ Rx
+
+
+def rot2euler(rot):
+    roll = np.arctan2(rot[2, 1], rot[2, 2])
+    pitch = -np.arcsin(rot[2, 0])
+    yaw = np.arctan2(rot[1, 0], rot[0, 0])
+    return np.array([roll, pitch, yaw])
 
 
 # device : x->forward, y->right, z->down
@@ -167,8 +234,13 @@ def get_warp_matrix(device_from_calib_euler, intrinsics, bigmodel_frame=False):
     return warp_matrix
 
 
-def get_intrinsics(width, height):
-    focal = DEVICE_CAMERAS[(width, height)]
+def get_intrinsics(width, height, focal, hfov):
+    """Use the given focal length, else the one of a known device camera, else the field of view."""
+    if focal is None and hfov is None and (width, height) in DEVICE_CAMERAS:
+        focal = DEVICE_CAMERAS[(width, height)]
+    if focal is None:
+        hfov = 60.0 if hfov is None else hfov
+        focal = (width / 2) / np.tan(np.deg2rad(hfov) / 2)
     return np.array(
         [[focal, 0.0, width / 2], [0.0, focal, height / 2], [0.0, 0.0, 1.0]]
     )
@@ -431,6 +503,136 @@ class ModelState:
         return parse_outputs(outs)
 
 
+class Calibrator:
+    """Estimates the mounting angles and the height of the camera while driving.
+
+    The direction of travel predicted by the model shows how far the camera is turned
+    away from straight ahead. The estimates are averaged in blocks of BLOCK_SIZE frames.
+    """
+
+    def __init__(self, rpy_init, height_init, valid_blocks):
+        self.cal_status = "uncalibrated"
+        self.reset(rpy_init, valid_blocks, height_init)
+        self.seeded = self.valid_blocks > 0
+        self.update_status()
+
+    def reset(
+        self, rpy_init, valid_blocks=0, height_init=HEIGHT_INIT, smooth_from=None
+    ):
+        self.rpy = np.array(rpy_init, dtype=np.float64)
+        self.height = float(height_init)
+        self.valid_blocks = valid_blocks
+
+        self.rpys = np.tile(self.rpy, (INPUTS_WANTED, 1))
+        self.heights = np.full(INPUTS_WANTED, self.height)
+
+        self.idx = 0
+        self.block_idx = 0
+
+        if smooth_from is None:
+            self.old_rpy = np.zeros(3)
+            self.old_rpy_weight = 0.0
+        else:
+            self.old_rpy = smooth_from
+            self.old_rpy_weight = 1.0
+
+    def get_valid_idxs(self):
+        # exclude the block being filled
+        before_current = list(range(self.block_idx))
+        after_current = list(
+            range(min(self.valid_blocks, self.block_idx + 1), self.valid_blocks)
+        )
+        return before_current + after_current
+
+    def update_status(self):
+        valid_idxs = self.get_valid_idxs()
+        if valid_idxs:
+            self.height = np.mean(self.heights[valid_idxs])
+            rpys = self.rpys[valid_idxs]
+            self.rpy = np.mean(rpys, axis=0)
+            calib_spread = np.abs(np.max(rpys, axis=0) - np.min(rpys, axis=0))
+        else:
+            calib_spread = np.zeros(3)
+
+        if self.valid_blocks < INPUTS_NEEDED:
+            if self.cal_status != "recalibrating":
+                self.cal_status = "uncalibrated"
+        elif (
+            PITCH_LIMITS[0] < self.rpy[1] < PITCH_LIMITS[1]
+            and YAW_LIMITS[0] < self.rpy[2] < YAW_LIMITS[1]
+        ):
+            self.cal_status = "calibrated"
+        else:
+            self.cal_status = "invalid"
+
+        # a large spread means the camera was remounted: restart from the last block,
+        # blending from the old angles so that the model input does not jump
+        spread_too_high = (
+            calib_spread[1] > MAX_ALLOWED_PITCH_SPREAD
+            or calib_spread[2] > MAX_ALLOWED_YAW_SPREAD
+        )
+        if spread_too_high and self.cal_status == "calibrated":
+            self.reset(self.rpys[self.block_idx - 1], smooth_from=self.rpy)
+            self.cal_status = "recalibrating"
+
+    def get_smooth_rpy(self):
+        if self.old_rpy_weight > 0:
+            return (
+                self.old_rpy_weight * self.old_rpy
+                + (1.0 - self.old_rpy_weight) * self.rpy
+            )
+        return self.rpy
+
+    def update(self, outs):
+        trans = outs["pose"][0, :3]
+        rot = outs["pose"][0, 3:]
+        trans_std = outs["pose_stds"][0, :3]
+        road_height = outs["road_transform"][0, 2]
+        road_height_std = outs["road_transform_stds"][0, 2]
+
+        self.old_rpy_weight = max(0.0, self.old_rpy_weight - 1 / SMOOTH_CYCLES)
+
+        straight_and_fast = (
+            trans[0] > MIN_SPEED_FILTER and abs(rot[2]) < MAX_YAW_RATE_FILTER
+        )
+        rpy_certain = np.arctan2(trans_std[1], trans[0]) < MAX_VEL_ANGLE_STD
+        height_certain = road_height_std < MAX_HEIGHT_STD
+        certain_if_calib = (rpy_certain and height_certain) or (
+            self.valid_blocks < INPUTS_NEEDED
+        )
+        if not (straight_and_fast and certain_if_calib):
+            return
+
+        # roll is not observable from the direction of travel
+        observed_rpy = np.array(
+            [0, -np.arctan2(trans[2], trans[0]), np.arctan2(trans[1], trans[0])]
+        )
+        new_rpy = rot2euler(euler2rot(self.get_smooth_rpy()) @ euler2rot(observed_rpy))
+        new_rpy[1] = np.clip(
+            new_rpy[1], PITCH_LIMITS[0] - 0.005, PITCH_LIMITS[1] + 0.005
+        )
+        new_rpy[2] = np.clip(new_rpy[2], YAW_LIMITS[0] - 0.005, YAW_LIMITS[1] + 0.005)
+
+        # running mean inside the block
+        weight = (BLOCK_SIZE - self.idx) / BLOCK_SIZE
+        self.rpys[self.block_idx] += weight * (new_rpy - self.rpys[self.block_idx])
+        self.heights[self.block_idx] += weight * (
+            road_height - self.heights[self.block_idx]
+        )
+
+        self.idx = (self.idx + 1) % BLOCK_SIZE
+        if self.idx == 0 and not self.seeded:
+            # the first block only corrects the model input and is collected again
+            self.seeded = True
+            self.rpy = self.rpys[0].copy()
+        elif self.idx == 0:
+            self.block_idx += 1
+            self.valid_blocks = max(self.block_idx, self.valid_blocks)
+            self.block_idx = self.block_idx % INPUTS_WANTED
+
+        self.update_status()
+
+
 def recognize_from_video(net):
     for video_path in args.input:
         logger.info(video_path)
@@ -440,13 +642,13 @@ def recognize_from_video(net):
         h = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
         fps = capture.get(cv2.CAP_PROP_FPS) or MODEL_RUN_FREQ
 
-        # mounting angles (roll, pitch, yaw) [rad] and height [m] of the camera
-        device_from_calib_euler = np.array(
-            [-0.00067168, 0.04894458, -0.01709714], dtype=np.float32
+        calibrator = Calibrator(
+            (args.roll, args.pitch, args.yaw), args.height, args.valid_blocks
         )
-        height = 1.3777677
+        device_from_calib_euler = calibrator.get_smooth_rpy().astype(np.float32)
+        height = calibrator.height
 
-        main_K = get_intrinsics(w, h)
+        main_K = get_intrinsics(w, h, args.focal, args.hfov)
         logger.info(f"size: {w}x{h}, fps: {fps:.2f}, focal: {main_K[0, 0]:.1f}px")
 
         transforms = {
@@ -458,8 +660,7 @@ def recognize_from_video(net):
             ),
         }
         traffic_convention = np.zeros((1, 2), dtype=np.float32)
-        # left-hand drive (right-hand traffic)
-        traffic_convention[0, 0] = 1
+        traffic_convention[0, int(args.rhd)] = 1
         frame_delay = DT_MDL
         action_delay = DT_MDL / 2
         lat_action_t = LAT_DELAY + frame_delay + action_delay
@@ -513,6 +714,9 @@ def recognize_from_video(net):
                 f"lead prob {lead_prob:.2f}  dist {lead_x:.1f} m",
                 f"v_ego {v_ego * 3.6:.1f} km/h",
                 f"action lat accel {lat_accel:.2f}  accel {accel:.2f}",
+                "calib rpy "
+                + " ".join(f"{np.degrees(a):+.2f}" for a in device_from_calib_euler)
+                + f" deg  height {height:.2f} m",
             ]
             if frame_count % 100 == 0:
                 logger.info(" | ".join(info_lines))
@@ -520,6 +724,23 @@ def recognize_from_video(net):
             res_img = draw_result(frame, outs, car_to_img, height, info_lines)
             writer.write(res_img)
             frame_count += 1
+
+            calibrator.update(outs)
+            if frame_count % CALIB_UPDATE_INTERVAL == 0:
+                device_from_calib_euler = calibrator.get_smooth_rpy().astype(np.float32)
+                height = calibrator.height
+                transforms["img"] = get_warp_matrix(
+                    device_from_calib_euler, main_K, False
+                ).astype(np.float32)
+                transforms["big_img"] = get_warp_matrix(
+                    device_from_calib_euler, main_K, True
+                ).astype(np.float32)
+                car_to_img = (
+                    main_K
+                    @ get_view_frame_from_calib_frame(*device_from_calib_euler, 0)[
+                        :, :3
+                    ]
+                )
 
         capture.release()
         writer.release()
@@ -529,6 +750,12 @@ def recognize_from_video(net):
                 f"frames: {frame_count}, "
                 f"average processing time {total_time / (frame_count - 1):.1f} ms"
             )
+        roll, pitch, yaw = calibrator.get_smooth_rpy()
+        logger.info(
+            f"calibration ({calibrator.cal_status}): --roll {roll:.6f} --pitch {pitch:.6f} "
+            f"--yaw {yaw:.6f} --height {calibrator.height:.4f} "
+            f"--valid_blocks {calibrator.valid_blocks}"
+        )
         logger.info(f"saved at : {savepath}")
 
     logger.info("Script finished successfully.")
