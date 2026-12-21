@@ -11,6 +11,8 @@ The accelerator columns include any operations that run on the CPU. A separate O
 
 Detic ran three NeuroPilot partitions. With its default dynamic input shape, all operations ran on the CPU. We fixed the input dimensions for the accelerated session and kept `Gather`, `Pow` and `Resize` on the CPU. Allowing NeuroPilot to handle `Resize` reduced the detection count from 27 to 13 on `desk.jpg`. The table uses the configuration that returned 27 detections. All 27 detections matched the ONNX Runtime CPU classes after one-to-one matching by descending box IoU (minimum 0.5). Mean IoU was 0.991 for boxes and 0.994 for masks. These figures measure agreement on one image.
 
+See also the [ailia SDK CPU and QNN results on the QCS9100 target](../qcs9100/) for the same two models.
+
 ## Test setup
 
 - [ailia-models at 1ebf26df](https://github.com/ailia-ai/ailia-models/tree/1ebf26dfc4c0c2642db92c0e9518b7b860a4667a), Python 3.13.5, Neuron Adapter 8.2.16.
