@@ -14,14 +14,14 @@ The Neutron columns show the requested backend. Both default models use floating
 | Model | Input (H × W) | ailia SDK CPU | ailia SDK Neutron | NXP ORT CPU | NXP ORT Neutron EP |
 | --- | --- | ---: | ---: | ---: | ---: |
 | YOLOX-S INT8 | 320 × 320 | 428.2 | 108.1 | 798.2 | 807.1 |
-| Detic SwinB LVIS INT8 MatMul | 600 × 800 | 12,687.2 | 11,004.4 | 13,098.4 | — |
+| Detic SwinB LVIS INT8 | 600 × 800 | 11,936.5 | 8,259.3 | 11,627.7 | 9,855.0 |
 
 - YOLOX-S uses the [COCO-calibrated INT8 model](https://github.com/ailia-ai/ailia-sdk-nxp-demo/blob/6c05c41fff3f434c52ece5b0ee359d2cd54d5098/models/yolox_s_320_int8.onnx). Its 320 × 320 input has one quarter of the pixels of the default model. The change in latency reflects both resolution and quantization.
-- Detic keeps the original resolution. ONNX Runtime 1.23.2 `quantize_dynamic` with `op_types_to_quantize=["MatMul"]`, `weight_type=QuantType.QInt8` and `per_channel=True` produced 114 `MatMulInteger` nodes. The all-zero weight zero points were stored as INT8 scalars for ailia compatibility.
+- Detic uses the [i.MX95 converter and calibration ranges](https://github.com/ailia-ai/ailia-sdk-nxp-demo/tree/5a949bc54852faf7b6af4c1d4c534b0a4f3bc4b6/calibration/detic). It keeps the original input size and uses dynamic activation quantization for fixed-weight matrix products. The converter calibrates 25 convolutions on all 5,000 COCO val2017 images and splits the three largest ROI projections into four parts.
 
 Both quantized models triggered Neutron mailbox interrupts with ailia Neutron. For YOLOX-S, the NXP ORT profile assigned some operations to the Neutron EP, but the mailbox interrupt count did not change. All backends returned seven detections for YOLOX-S at 320 × 320.
 
-For quantized Detic, ailia Neutron returned 26 detections and both CPU backends returned 27. Detection counts alone do not establish accuracy. NXP ORT with the Neutron EP failed on the first inference at `Reshape_2413` (input shape `[1, 49, 384]`, requested shape `[638, 49, 3, 4, 32]`), so no time is reported.
+For quantized Detic, both Neutron backends triggered mailbox interrupts. All four backends returned 27 detections on every timed run. Compared with the original FP32 model on NXP ORT CPU, ailia Neutron labeled one monitor as a TV. The 26 class-matched detections with box IoU ≥ 0.5 had a mean mask IoU of 98.64%.
 
 ## Test setup
 
@@ -35,8 +35,8 @@ For quantized Detic, ailia Neutron returned 26 detections and both CPU backends 
 1. Prepare inputs once using the sample preprocessing from ailia-models.
    - YOLOX-S uses `yolox_s.opt.onnx` and [input.jpg](../../object_detection/yolox/input.jpg). Apply `yolox_utils.preproc` at the listed resolution and add a batch dimension.
    - Detic uses `Detic_C2_SwinB_896_4x_IN-21K+COCO_lvis_op16.onnx` and [desk.jpg](../../object_detection/detic/desk.jpg). Apply `detic.preprocess` and pass the original image size `[960, 1280]` as the INT64 input `im_hw`.
-2. Use a separate session per model and backend with six CPU threads and profiling disabled. For Detic, use the memory settings from `detic.py`. Set ORT intra-op threads to six and inter-op threads to one.
-3. Time synchronous calls with `time.perf_counter_ns()`. Use ailia `Net.run` for YOLOX-S, `Net.predict` for Detic and ORT `InferenceSession.run` for both models.
+2. Use a separate session per model and backend with six CPU threads and profiling disabled. For the default Detic model, use the memory settings from `detic.py`. For quantized Detic, use ailia memory mode 11 on both backends. Set ORT intra-op threads to six and inter-op threads to one.
+3. Time synchronous calls with `time.perf_counter_ns()`. Use ailia `Net.run` for YOLOX-S and quantized Detic, and `Net.predict` for the default Detic model. Use ORT `InferenceSession.run` for all models.
 4. Exclude session creation, image preprocessing, application postprocessing and rendering. Operations inside the ONNX graph, including Detic mask generation, count toward latency.
 
 ## Per-run times (ms)
@@ -55,6 +55,7 @@ For quantized Detic, ailia Neutron returned 26 detections and both CPU backends 
 | YOLOX-S INT8 | ailia SDK Neutron | 108.6, 107.4, 108.3, 109.2, 108.6, 107.1, 106.8, 107.5, 108.0, 109.4 |
 | YOLOX-S INT8 | NXP ORT CPU | 836.0, 795.3, 794.3, 793.5, 793.7, 794.0, 793.6, 793.4, 795.5, 792.7 |
 | YOLOX-S INT8 | NXP ORT Neutron EP | 807.3, 806.3, 807.2, 806.2, 806.1, 810.0, 808.3, 806.6, 806.8, 806.7 |
-| Detic SwinB LVIS INT8 MatMul | ailia SDK CPU | 12837.0, 12612.7, 12631.7, 12608.5, 12632.8, 12646.6, 12824.9, 12687.0, 12708.4, 12682.2 |
-| Detic SwinB LVIS INT8 MatMul | ailia SDK Neutron | 10833.6, 11045.4, 11156.0, 11059.3, 11076.5, 10897.3, 11014.0, 11006.7, 11040.3, 10914.8 |
-| Detic SwinB LVIS INT8 MatMul | NXP ORT CPU | 13071.3, 13018.0, 13210.9, 13095.7, 13088.2, 13032.0, 13115.7, 13116.1, 13129.5, 13106.2 |
+| Detic SwinB LVIS INT8 | ailia SDK CPU | 11983.7, 11941.4, 11960.0, 11882.3, 11951.2, 11970.7, 11948.2, 11912.8, 11889.2, 11925.3 |
+| Detic SwinB LVIS INT8 | ailia SDK Neutron | 8308.8, 8284.4, 8283.7, 8224.8, 8291.4, 8224.8, 8267.2, 8229.0, 8277.4, 8201.4 |
+| Detic SwinB LVIS INT8 | NXP ORT CPU | 11703.8, 11630.6, 11636.4, 11616.1, 11608.8, 11657.3, 11610.3, 11602.0, 11605.8, 11606.3 |
+| Detic SwinB LVIS INT8 | NXP ORT Neutron EP | 9936.1, 9872.0, 9842.3, 9836.7, 9844.6, 9855.6, 9825.6, 9856.1, 9835.4, 9845.4 |
