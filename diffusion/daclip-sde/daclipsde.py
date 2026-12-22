@@ -36,7 +36,14 @@ parser = get_base_parser(
     'Controlling Vision-Language Models for Universal Image Restoration Official PyTorch Implementation of DA-CLIP. ', IMAGE_PATH, SAVE_IMAGE_PATH,
 )
 parser.add_argument('--onnx', action='store_true', help='execute onnxruntime version.')
+parser.add_argument(
+    '--seed', type=int, default=None,
+    help='random seed'
+)
 args = update_parser(parser)
+
+if args.seed is not None:
+    np.random.seed(args.seed)
 
 
 # ======================

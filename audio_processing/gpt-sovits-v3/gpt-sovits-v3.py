@@ -91,7 +91,14 @@ parser.add_argument(
 )
 parser.add_argument("--onnx", action="store_true", help="use onnx runtime")
 parser.add_argument("--profile", action="store_true", help="use profile model")
+parser.add_argument(
+    "--seed", type=int, default=None,
+    help="random seed"
+)
 args = update_parser(parser, check_input_type=False)
+
+if args.seed is not None:
+    np.random.seed(args.seed)
 
 
 COPY_BLOB_DATA = True
