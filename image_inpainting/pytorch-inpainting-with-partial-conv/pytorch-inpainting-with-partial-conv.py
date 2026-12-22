@@ -45,7 +45,14 @@ parser.add_argument(
     '-mi', '--mask-index', type=int, metavar='INDEX', default=None,
     help='Mask index. If not specified, it will be randomly selected.'
 )
+parser.add_argument(
+    '--seed', type=int, default=None,
+    help='random seed'
+)
 args = update_parser(parser)
+
+if args.seed is not None:
+    random.seed(args.seed)
 
 
 # ======================
