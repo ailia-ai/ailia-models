@@ -60,7 +60,14 @@ parser.add_argument(
     action='store_true',
     help='Flag to output results to json file.'
 )
+parser.add_argument(
+    '--seed', type=int, default=None,
+    help='random seed'
+)
 args = update_parser(parser)
+
+if args.seed is not None:
+    np.random.seed(args.seed)
 
 
 # ======================
