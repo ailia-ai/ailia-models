@@ -51,7 +51,14 @@ parser.add_argument(
     '--profile', action='store_true',
     help='use profile model'
 )
+parser.add_argument(
+    '--seed', type=int, default=None,
+    help='random seed'
+)
 args = update_parser(parser, check_input_type=False)
+
+if args.seed is not None:
+    np.random.seed(args.seed)
 
 if args.model == "nvidia":
     WEIGHT_PATH_DECODER_ITER = 'decoder_iter.onnx'
