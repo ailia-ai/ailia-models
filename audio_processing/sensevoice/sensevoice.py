@@ -54,7 +54,14 @@ parser.add_argument(
 	help="use int4 or int8 quantized model.",
 )
 parser.add_argument("--finetuning", type=str, default=None, help="use finetuning model", choices=(None, "japanese"))
+parser.add_argument(
+	"--seed", type=int, default=None,
+	help="random seed (not applied when using --disable_ailia_audio)"
+)
 args = update_parser(parser)
+
+if args.seed is not None:
+	np.random.seed(args.seed)
 
 # ======================
 # Models
