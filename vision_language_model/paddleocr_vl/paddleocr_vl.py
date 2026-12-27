@@ -2,15 +2,16 @@ import json
 import math
 import re
 import sys
+import time
 from logging import getLogger
 
 import ailia
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 
 # import original modules
 sys.path.append("../../util")
-from arg_utils import get_base_parser, update_parser  # noqa
+from arg_utils import get_base_parser, get_savepath, update_parser  # noqa
 from model_utils import check_and_download_file, check_and_download_models  # noqa
 from resize_utils import tv_resize  # noqa
 
@@ -28,10 +29,18 @@ EMBED_PATH = "paddleocr-vl-1.8_embed_tokens.npy"
 REMOTE_PATH = "https://storage.googleapis.com/ailia-models/paddleocr_vl/"
 
 IMAGE_PATH = "demo.png"
+SAVE_IMAGE_PATH = "output.png"
 
 TOKENIZER_PATH = "./tokenizer/"
 
-PROMPT = "OCR:"
+PROMPTS = {
+    "ocr": "OCR:",
+    "table": "Table Recognition:",
+    "formula": "Formula Recognition:",
+    "chart": "Chart Recognition:",
+    "spotting": "Spotting:",
+    "seal": "Seal Recognition:",
+}
 
 NUM_LAYERS = 18
 NUM_KV_HEADS = 2
@@ -41,6 +50,8 @@ PATCH_SIZE = 14
 MERGE_SIZE = 2
 MIN_PIXELS = 112896
 MAX_PIXELS = 1280 * 28 * 28
+SPOTTING_MAX_PIXELS = 2048 * 28 * 28
+SPOTTING_UPSCALE_THRESHOLD = 1500
 
 BOS_TOKEN = "<|begin_of_sentence|>"
 IMAGE_START_TOKEN = "<|IMAGE_START|>"
@@ -52,11 +63,25 @@ IMAGE_TOKEN_ID = 100295
 IMAGE_END_TOKEN_ID = 101306
 EOS_TOKEN_ID = 2
 
+COPY_BLOB_DATA = True
+
 # ======================
 # Argument Parser Config
 # ======================
 
-parser = get_base_parser("PaddleOCR-VL", IMAGE_PATH, None)
+parser = get_base_parser("PaddleOCR-VL", IMAGE_PATH, SAVE_IMAGE_PATH)
+parser.add_argument(
+    "--task",
+    default="ocr",
+    choices=PROMPTS,
+    help="recognition task",
+)
+parser.add_argument(
+    "--max_new_tokens",
+    type=int,
+    default=512,
+    help="maximum number of tokens to generate",
+)
 parser.add_argument(
     "--disable_ailia_tokenizer",
     action="store_true",
@@ -165,14 +190,20 @@ def smart_resize(height, width, factor, min_pixels, max_pixels):
     return h_bar, w_bar
 
 
-def preprocess(img):
+def preprocess(img, task):
     """
     Returns
       pixel_values   : [num_patches, 3, 14, 14]
       image_grid_thw : [1, 3]
     """
+    max_pixels = MAX_PIXELS
+    if task == "spotting":
+        max_pixels = SPOTTING_MAX_PIXELS
+        if max(img.size) < SPOTTING_UPSCALE_THRESHOLD:
+            img = img.resize((img.width * 2, img.height * 2), Image.Resampling.LANCZOS)
+
     height, width = smart_resize(
-        img.height, img.width, PATCH_SIZE * MERGE_SIZE, MIN_PIXELS, MAX_PIXELS
+        img.height, img.width, PATCH_SIZE * MERGE_SIZE, MIN_PIXELS, max_pixels
     )
     img = tv_resize(np.array(img), (height, width), interpolation="bicubic")
     img = (img.astype(np.float32) - 127.5) / 127.5
@@ -210,6 +241,22 @@ def get_position_ids(input_ids, image_grid_thw):
     return position_ids[:, None].astype(np.int64), int(after_start + num_after)
 
 
+def draw_spotting(img, text):
+    """Each line is a text followed by 8 <|LOC_n|> tokens: 4 corners (x, y) in 0-1000."""
+    img = img.copy()
+    draw = ImageDraw.Draw(img)
+    for line in text.splitlines():
+        locs = [int(v) for v in re.findall(r"<\|LOC_(\d+)\|>", line)]
+        if len(locs) != 8:
+            continue
+        points = [
+            (x * img.width / 1000, y * img.height / 1000)
+            for x, y in zip(locs[0::2], locs[1::2])
+        ]
+        draw.polygon(points, outline=(255, 0, 0), width=2)
+    return img
+
+
 # ======================
 # Main functions
 # ======================
@@ -234,19 +281,36 @@ def kv_names(prefix):
 
 
 def decode_step(models, inputs_embeds, position_ids, past):
+    """past is None when the KV cache of the previous step is kept inside the ailia network."""
     net = models["language_model"]
-    if not args.onnx:
-        output = net.predict([inputs_embeds, position_ids, *past])
-    else:
+    past_names, present_names = kv_names("past_key_values"), kv_names("present")
+
+    if args.onnx:
         feed = {"inputs_embeds": inputs_embeds, "position_ids": position_ids}
-        feed.update(zip(kv_names("past_key_values"), past))
-        output = net.run(None, feed)
-    logits, *present = output
-    return logits, present
+        feed.update(zip(past_names, past))
+        logits, *present = net.run(None, feed)
+        return logits, present
+
+    if past is not None:
+        logits, *present = net.predict([inputs_embeds, position_ids, *past])
+        return logits, None if COPY_BLOB_DATA else present
+
+    present_shapes = [
+        net.get_blob_shape(net.find_blob_index_by_name(name)) for name in present_names
+    ]
+    net.set_input_blob_data(inputs_embeds, net.find_blob_index_by_name("inputs_embeds"))
+    net.set_input_blob_data(position_ids, net.find_blob_index_by_name("position_ids"))
+    for past_name, present_name, shape in zip(
+        past_names, present_names, present_shapes
+    ):
+        net.set_input_blob_shape(shape, net.find_blob_index_by_name(past_name))
+        net.copy_blob_data(past_name, present_name)
+    net.update()
+    logits = net.get_blob_data(net.find_blob_index_by_name("logits"))
+    return logits, None
 
 
 def generate(models, input_ids, image_embeds, image_grid_thw):
-    max_new_tokens = 512
     embed_tokens = models["embed_tokens"]
 
     inputs_embeds = embed_tokens[input_ids]
@@ -259,8 +323,13 @@ def generate(models, input_ids, image_embeds, image_grid_thw):
     ]
 
     tokens = []
-    while len(tokens) < max_new_tokens:
+    while len(tokens) < args.max_new_tokens:
+        start = time.perf_counter()
         logits, past = decode_step(models, inputs_embeds, position_ids, past)
+        if args.benchmark and len(tokens) < 2:
+            name = "decode" if tokens else "prefill"
+            logger.info(f"\t{name} time {(time.perf_counter() - start) * 1000:.0f} ms")
+
         token = int(np.argmax(logits[0, -1]))
         if token == EOS_TOKEN_ID:
             break
@@ -276,9 +345,16 @@ def generate(models, input_ids, image_embeds, image_grid_thw):
 def predict(models, img):
     tokenizer = models["tokenizer"]
 
-    pixel_values, image_grid_thw = preprocess(img)
+    pixel_values, image_grid_thw = preprocess(img, args.task)
+
+    start = time.perf_counter()
     image_embeds = encode_image(models, pixel_values, image_grid_thw)
-    input_ids = tokenizer.encode_prompt(PROMPT, len(image_embeds))
+    if args.benchmark:
+        logger.info(
+            f"\tvision encoder time {(time.perf_counter() - start) * 1000:.0f} ms"
+        )
+
+    input_ids = tokenizer.encode_prompt(PROMPTS[args.task], len(image_embeds))
     tokens = generate(models, input_ids, image_embeds, image_grid_thw)
     return tokenizer.decode(tokens)
 
@@ -289,8 +365,29 @@ def recognize_from_image(models):
         img = Image.open(image_path).convert("RGB")
 
         logger.info("Start inference...")
-        text = predict(models, img)
+        if args.benchmark:
+            logger.info("BENCHMARK mode")
+            total_time_estimation = 0
+            for i in range(args.benchmark_count):
+                start = int(round(time.time() * 1000))
+                text = predict(models, img)
+                end = int(round(time.time() * 1000))
+                estimation_time = end - start
+                logger.info(f"\tailia processing estimation time {estimation_time} ms")
+                if i != 0:
+                    total_time_estimation += estimation_time
+            logger.info(
+                f"\taverage time estimation {total_time_estimation / (args.benchmark_count - 1)} ms"
+            )
+        else:
+            text = predict(models, img)
+
         print(text)
+
+        if args.task == "spotting":
+            savepath = get_savepath(args.savepath, image_path, ext=".png")
+            draw_spotting(img, text).save(savepath)
+            logger.info(f"saved at : {savepath}")
 
     logger.info("Script finished successfully.")
 
