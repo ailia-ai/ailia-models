@@ -2,21 +2,21 @@
 
 The test board was an Advantech AIR055 A1. Linux reports QCS9075 (SoC ID 676). Qualcomm AI Runtime (QAIRT) reports QNN SoC model 77, the QCS9100 target, with Hexagon v73 and 8 MB of VTCM.
 
-The table shows mean inference latency in milliseconds per image. Each result excludes one warm-up and averages the next 10 calls on the same session. Speedup is CPU latency divided by QNN latency, using unrounded means.
+The table shows mean inference latency in milliseconds per image. We excluded one warm-up call per session and timed the next 10 calls. Each backend ran three sessions for YOLOX-S and one for Detic. Speedup is CPU latency divided by QNN latency, using unrounded means.
 
 | Model | Input (H × W) | ailia SDK CPU | ailia SDK + QNN HTP | Speedup |
 | --- | --- | ---: | ---: | ---: |
-| [YOLOX-S](../../object_detection/yolox/) | 640 × 640 | 114.5 | 40.2 | 2.85× |
-| [Detic SwinB LVIS](../../object_detection/detic/) | 600 × 800 | 2,580.3 | 1,607.4 | 1.61× |
+| [YOLOX-S](../../object_detection/yolox/) | 640 × 640 | 115.0 | 14.6 | 7.87× |
+| [Detic SwinB LVIS](../../object_detection/detic/) | 600 × 800 | 2,584.5 | 1,567.6 | 1.65× |
 
-The first QNN call took **1.21 s for YOLOX-S** and **625.3 s for Detic**. The SDK built the HTP graphs on the device from the original ONNX models. Detic spent 621.6 s finalizing its largest graph. These times are excluded from the averages.
+The first QNN call averaged **0.83 s for YOLOX-S** and took **620.1 s for Detic**. The SDK built the HTP graphs on the device from the original ONNX models. Detic spent 617.1 s finalizing its largest graph. These times are excluded from the averages.
 
-The SDK execution summaries showed one executed QNN segment for YOLOX-S (all 123 layers) and 16 for Detic (1,266 layers). The QNN column includes the remaining CPU work in Detic.
+The SDK execution summaries showed one executed QNN segment for YOLOX-S (all 123 layers) and three for Detic (1,252 layers). The QNN column includes the remaining CPU work in Detic.
 
 ## Test setup
 
 - Ubuntu 24.04.3 LTS (ARM64), Linux `6.8.0-1057-qcom`, 8 Cortex-A78C cores, Python 3.12.3 and NumPy 1.26.4.
-- ailia SDK and Python bindings 1.7.0.0, development revision `89bbe35b62` on `genio520`. The ARM64 Linux Release build used Clang 15, QAIRT 2.47 headers, `BUILD_QNN=ON` and `BUILD_BLAS=OFF`.
+- ailia SDK 1.7.0.0 (revision `1b28596427` on `master`) and ailia Python 1.7.0.0. The ARM64 Linux Release build used Clang 14, QAIRT 2.47 headers, `BUILD_QNN=ON`, `BUILD_NEURON_ADAPTER=ON` and `BUILD_BLAS=OFF`.
 - QAIRT 2.40.0.251030 (Ubuntu package `libqnn1`), Hexagon HTP with FP16 computation. Environment 0 selected CPU and environment 1 selected `QNN-HTP_QTI_AISW`. Both used automatic thread selection. QNN used the default power settings.
 - [ailia-models at 41ba936f](https://github.com/ailia-ai/ailia-models/tree/41ba936f38212b26353022c5fd74e8ed9356115d). Both backends received identical input arrays prepared with the [Genio 520 benchmark procedure](../genio520/#measurement-procedure).
 
