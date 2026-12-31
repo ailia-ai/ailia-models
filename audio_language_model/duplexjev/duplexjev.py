@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import random
 import sys
 import time
@@ -13,9 +14,7 @@ import soundfile as sf
 from scipy.signal import resample_poly
 
 # Disable TF32 so that MatMul on CUDA is computed in full FP32 precision.
-# import os
-# os.environ["NVIDIA_TF32_OVERRIDE"] = "0"
-
+os.environ["NVIDIA_TF32_OVERRIDE"] = "0"
 
 # import original modules
 sys.path.append("../../util")
