@@ -1,0 +1,96 @@
+[
+  {
+    "id": "turn",
+    "text": "Has the user finished speaking?",
+    "options": [
+      "finished, the assistant can reply",
+      "not finished, still talking",
+      "just a backchannel, not taking the turn",
+      "hesitating or asking to wait"
+    ]
+  },
+  {
+    "id": "reply",
+    "text": "What should the assistant do now?",
+    "options": [
+      "reply now",
+      "keep listening",
+      "give a short acknowledgement"
+    ]
+  },
+  {
+    "id": "barge_in",
+    "text": "Is the user trying to interrupt or take over the conversation?",
+    "options": [
+      "yes",
+      "no"
+    ]
+  },
+  {
+    "id": "intent",
+    "text": "What is the user doing?",
+    "options": [
+      "asking a question",
+      "making a request",
+      "chatting",
+      "complaining",
+      "confirming or agreeing",
+      "declining or refusing"
+    ]
+  },
+  {
+    "id": "emotion",
+    "text": "What is the speaker's emotional state?",
+    "options": [
+      "neutral",
+      "happy",
+      "angry",
+      "sad"
+    ]
+  },
+  {
+    "id": "gender",
+    "text": "What is the perceived gender of the speaker?",
+    "options": [
+      "female",
+      "male"
+    ]
+  },
+  {
+    "id": "language",
+    "text": "Which language is the user speaking?",
+    "options": [
+      "Chinese",
+      "English",
+      "other"
+    ]
+  },
+  {
+    "id": "human",
+    "text": "Does the user want to talk to a human agent?",
+    "options": [
+      "yes",
+      "no"
+    ]
+  },
+  {
+    "id": "sound",
+    "text": "Besides speech, which sound can be heard in this audio?",
+    "options": [
+      "laughter",
+      "breathing",
+      "coughing",
+      "a sigh",
+      "None of these"
+    ]
+  },
+  {
+    "id": "style",
+    "text": "How is the speaker talking?",
+    "options": [
+      "whispering",
+      "speaking very loudly / shouting",
+      "a normal speaking voice"
+    ]
+  }
+]
